@@ -1,0 +1,12 @@
+{
+  "provider": "DEEPSEEK",
+  "model": "deepseek-chat",
+  "providerConfig": {
+    "DEEPSEEK": {
+      "name": "deepseek",
+      "base_url": "https://api.deepseek.com",
+      "wire_api": "responses",
+      "experimental_bearer_token": "sk-547df426ea1f4e42825faa2d5df9384d"
+    }
+  }
+}
