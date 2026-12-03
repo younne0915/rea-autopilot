@@ -19,6 +19,7 @@ You are one autonomous round of an APK reverse-engineering pipeline. There is NO
 - apktool output (manifest, resources, smali): {{APKTOOL_DIR}}
 - Evidence JSON collected at prep: {{EVIDENCE_DIR}}
 - Reversing goal: {{GOAL}}
+{{SEED_CONTEXT}}
 
 ## Available tools (run via shell)
 

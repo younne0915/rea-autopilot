@@ -8,7 +8,8 @@
 //   --effort <level>     codex reasoning effort for analysis rounds (default medium)
 //   --resume <run_id>    resume an existing run (skips prep if done)
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, copyFileSync, rmSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, copyFileSync, rmSync, readdirSync, statSync, linkSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import {
   REA_DIR, NODE24, REA_MJS, JADX_BAT, APKTOOL_BAT,
@@ -28,8 +29,19 @@ function argVal(flag) {
   const i = argv.indexOf(flag);
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : null;
 }
-let APK_IN = argv.find((a) => !a.startsWith("--"));
-const GOAL = argv.find((a) => !a.startsWith("--") && a !== APK_IN);
+// --prep-from <run_id>: reuse an earlier run's prep artifacts (apktool/jadx/target.apk/unpacked dex)
+// instead of re-decompiling the same APK. Positional args must come first.
+const VALUE_FLAGS = new Set(["--max-rounds", "--round-min", "--effort", "--resume", "--prep-from", "--provider", "--model", "--api-key", "--seed"]);
+const POSITIONALS = [];
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a.startsWith("--")) { if (VALUE_FLAGS.has(a)) i++; continue; }
+  POSITIONALS.push(a);
+}
+let APK_IN = POSITIONALS[0];
+const GOAL = POSITIONALS[1];
+const PREP_FROM = argVal("--prep-from");
+const SEED_NOTE = argVal("--seed");
 if (!APK_IN || !GOAL) {
   console.error(`Usage: node run.mjs <apk-path> "<reversing goal>" [--max-rounds 8] [--round-min 30] [--effort medium]`);
   process.exit(2);
@@ -101,8 +113,90 @@ function render(tplFile, vars) {
 // extractJsonBlock now imported from ./lib/jsonl.mjs
 
 // ---------- Phase 1: deterministic prep ----------
+function countFiles(dir, ext) {
+  let n = 0;
+  const walk = (d) => {
+    let entries; try { entries = readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory()) walk(`${d}/${e.name}`);
+      else if (e.name.endsWith(ext)) n++;
+    }
+  };
+  walk(dir);
+  return n;
+}
+
+function linkDirInto(src, dst) {
+  if (!existsSync(src)) return false;
+  if (existsSync(dst)) return true;
+  if (process.platform === "win32") {
+    const r = spawnSync("cmd", ["/c", "mklink", "/J", dst.replace(/\//g, "\\"), src.replace(/\//g, "\\")], { encoding: "utf8", windowsHide: true });
+    if (r.status === 0) return true;
+    log(`[warn] junction failed for ${dst} - copying instead: ${String(r.stderr || r.stdout || "").slice(0, 200)}`);
+  } else {
+    try { symlinkSync(src, dst, "dir"); return true; } catch {}
+  }
+  cpSync(src, dst, { recursive: true });
+  return true;
+}
+
+// Seed a run from an earlier run's workspace: no re-copy of a multi-GB APK, no apktool/jadx re-run.
+async function prepFrom(fromId) {
+  log(`=== Phase 1 (seeded): reusing prep artifacts from run ${fromId} ===`);
+  const SRC = `${ROOT}/runs/${fromId}/workspace`;
+  if (!existsSync(SRC)) throw new Error(`--prep-from workspace not found: ${SRC}`);
+
+  const APK = `${WS}/target.apk`;
+  if (!existsSync(APK)) {
+    try { linkSync(`${SRC}/target.apk`, APK); log("target.apk hardlinked (read-only copy reused)"); }
+    catch { cpSync(`${SRC}/target.apk`, APK); log("target.apk copied"); }
+  }
+  const sha = sha256File(APK);
+
+  for (const d of ["apktool", "jadx_src", "jadx_unpacked", "jadx_realms"]) {
+    if (existsSync(`${SRC}/${d}`)) { linkDirInto(`${SRC}/${d}`, `${WS}/${d}`); log(`linked ${d}`); }
+  }
+
+  // small evidence / unpacked artifacts: copy (do not link files)
+  const SRC_EVID = `${SRC}/evidence`;
+  if (existsSync(SRC_EVID)) {
+    for (const e of readdirSync(SRC_EVID)) {
+      const p = `${SRC_EVID}/${e}`;
+      try { if (statSync(p).size < 16e6 && !existsSync(`${EVID}/${e}`)) copyFileSync(p, `${EVID}/${e}`); } catch {}
+    }
+  }
+  for (const f of ["unpacked_classes1.dex", "unpacked_classes2.dex", "unpack_full.py", "REPRO.md"]) {
+    if (existsSync(`${SRC}/${f}`) && !existsSync(`${WS}/${f}`)) { try { copyFileSync(`${SRC}/${f}`, `${WS}/${f}`); } catch {} }
+  }
+
+  let pkgName = "unknown";
+  try {
+    const pkg = JSON.parse(readFileSync(`${EVID}/package.json`, "utf8"));
+    pkgName = pkg?.normalized_result?.manifest?.package || pkg?.normalized_result?.package_name || pkgName;
+  } catch {}
+
+  const javaShell = existsSync(`${WS}/jadx_src`) ? countFiles(`${WS}/jadx_src`, ".java") : 0;
+  const javaReal = existsSync(`${WS}/jadx_unpacked`) ? countFiles(`${WS}/jadx_unpacked`, ".java") : 0;
+
+  const briefing = `# Run briefing (seeded from run ${fromId})
+- APK: ${APK} (read-only copy)
+- SHA-256: ${sha}
+- Package: ${pkgName}
+- Shell-layer jadx sources (only the packer stub, ~${javaShell} files): ${WS}/jadx_src
+- REAL app jadx sources (unpacked from the packer, ${javaReal} java files) - USE THIS ONE: ${WS}/jadx_unpacked/sources
+- Unpacked dex: ${WS}/unpacked_classes1.dex, ${WS}/unpacked_classes2.dex
+- apktool output: ${WS}/apktool (manifest, resources.arsc, smali is STUB-only, assets/, lib/)
+- Evidence JSON: ${EVID}/signature.json, ${EVID}/package.json
+- Reversing goal: ${GOAL}
+`;
+  writeFileSync(`${WS}/briefing.md`, briefing, "utf8");
+  log(`prep(seeded) done: shell java=${javaShell}, real java=${javaReal}`);
+  return { APK, sha, pkgName, javaCount: javaReal };
+}
+
 async function prep() {
   log("=== Phase 1: deterministic prep ===");
+  if (PREP_FROM) return prepFrom(PREP_FROM);
   const t0 = Date.now();
   // read-only copy of the apk into the workspace
   const APK = `${WS}/target.apk`;
@@ -270,6 +364,20 @@ async function judgeRound(state, fps) {
 }
 
 // ---------- analysis round ----------
+function seedContext() {
+  const parts = [];
+  if (PREP_FROM) {
+    parts.push(
+      `- WARNING: \`${WS}/jadx_src\` contains ONLY the packer stub dex (a few dozen files). ` +
+      `The REAL application classes were unpacked from the NetEase NESec packer and are at \`${WS}/jadx_unpacked/sources\` (search that tree first).` +
+      `\n- Run ${PREP_FROM} reverse-engineered the PACKER itself; its report is at \`${ROOT}/runs/${PREP_FROM}/findings.md\`. ` +
+      `Read it only for packer context (string cipher, .so layout). Do not redo packer analysis.`
+    );
+  }
+  if (SEED_NOTE && existsSync(SEED_NOTE)) parts.push(readFileSync(SEED_NOTE, "utf8").slice(0, 6000));
+  return parts.length ? `\n## Seeded context (from earlier work - verify each lead, do not trust blindly)\n${parts.join("\n\n")}\n` : "";
+}
+
 async function analysisRound(state, focus, strategyNote) {
   const rnd = String(state.round).padStart(2, "0");
   const prompt = render(`${PROMPTS}/system.md`, {
@@ -285,6 +393,7 @@ async function analysisRound(state, focus, strategyNote) {
     MAX_ROUNDS,
     FOCUS: focus,
     STRATEGY_NOTE: strategyNote || "(none)",
+    SEED_CONTEXT: seedContext(),
   });
   writeFileSync(`${LOGS}/round-${rnd}.prompt.txt`, prompt, "utf8");
   log(`round ${state.round} launching codex exec (timeout ${ROUND_MIN} min), focus: ${focus.slice(0, 120)}`);
@@ -513,6 +622,12 @@ async function main() {
   saveState(RUN_DIR, state);
   log(`=== DONE: ${RUN_DIR}/findings.md ===`);
   console.log(`\n[ok] findings: ${RUN_DIR}/findings.md`);
+  // Hard exit: codex exec / spawn wrappers can leave a pipe or timer handle open,
+  // which keeps the event loop alive forever after the run is finished. That also
+  // means process.on("exit") never fires and .lock is never released, so any
+  // external watcher waiting on the lock hangs until it is killed by hand.
+  releaseLock(RUN_DIR);
+  process.exit(0);
 }
 
 function judgeHintNote(logsDir, upcomingRound) {
